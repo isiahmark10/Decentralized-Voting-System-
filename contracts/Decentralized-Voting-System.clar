@@ -1,0 +1,384 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-unauthorized (err u102))
+(define-constant err-already-exists (err u103))
+(define-constant err-voting-not-active (err u104))
+(define-constant err-already-voted (err u105))
+(define-constant err-invalid-candidate (err u106))
+(define-constant err-voting-ended (err u107))
+(define-constant err-voting-not-ended (err u108))
+(define-constant err-insufficient-signers (err u200))
+(define-constant err-proposal-not-found (err u201))
+(define-constant err-already-signed (err u202))
+(define-constant err-not-authorized-signer (err u203))
+(define-constant err-proposal-expired (err u204))
+(define-constant err-already-executed (err u205))
+
+(define-data-var proposal-counter uint u0)
+(define-data-var required-signatures uint u3)
+
+(define-data-var election-counter uint u0)
+
+(define-map elections
+    { election-id: uint }
+    {
+        title: (string-ascii 100),
+        description: (string-ascii 500),
+        creator: principal,
+        start-block: uint,
+        end-block: uint,
+        is-active: bool,
+        total-votes: uint,
+    }
+)
+
+(define-map candidates
+    {
+        election-id: uint,
+        candidate-id: uint,
+    }
+    {
+        name: (string-ascii 50),
+        description: (string-ascii 200),
+        vote-count: uint,
+    }
+)
+
+(define-map candidate-counter
+    { election-id: uint }
+    { count: uint }
+)
+
+(define-map voters
+    {
+        election-id: uint,
+        voter: principal,
+    }
+    {
+        has-voted: bool,
+        voted-for: uint,
+        vote-block: uint,
+    }
+)
+
+(define-map registered-voters
+    {
+        election-id: uint,
+        voter: principal,
+    }
+    { is-registered: bool }
+)
+
+(define-public (create-election
+        (title (string-ascii 100))
+        (description (string-ascii 500))
+        (duration-blocks uint)
+    )
+    (let (
+            (election-id (+ (var-get election-counter) u1))
+            (start-block stacks-block-height)
+            (end-block (+ stacks-block-height duration-blocks))
+        )
+        (map-set elections { election-id: election-id } {
+            title: title,
+            description: description,
+            creator: tx-sender,
+            start-block: start-block,
+            end-block: end-block,
+            is-active: true,
+            total-votes: u0,
+        })
+        (map-set candidate-counter { election-id: election-id } { count: u0 })
+        (var-set election-counter election-id)
+        (ok election-id)
+    )
+)
+
+(define-public (add-candidate
+        (election-id uint)
+        (name (string-ascii 50))
+        (description (string-ascii 200))
+    )
+    (let (
+            (election (unwrap! (map-get? elections { election-id: election-id })
+                err-not-found
+            ))
+            (current-count (default-to u0
+                (get count
+                    (map-get? candidate-counter { election-id: election-id })
+                )))
+            (candidate-id (+ current-count u1))
+        )
+        (asserts! (is-eq (get creator election) tx-sender) err-unauthorized)
+        (asserts! (get is-active election) err-voting-not-active)
+        (asserts! (< stacks-block-height (get start-block election)) err-voting-ended)
+        (map-set candidates {
+            election-id: election-id,
+            candidate-id: candidate-id,
+        } {
+            name: name,
+            description: description,
+            vote-count: u0,
+        })
+        (map-set candidate-counter { election-id: election-id } { count: candidate-id })
+        (ok candidate-id)
+    )
+)
+
+(define-public (register-voter
+        (election-id uint)
+        (voter principal)
+    )
+    (let ((election (unwrap! (map-get? elections { election-id: election-id }) err-not-found)))
+        (asserts! (is-eq (get creator election) tx-sender) err-unauthorized)
+        (asserts! (get is-active election) err-voting-not-active)
+        (map-set registered-voters {
+            election-id: election-id,
+            voter: voter,
+        } { is-registered: true }
+        )
+        (ok true)
+    )
+)
+
+(define-public (cast-vote
+        (election-id uint)
+        (candidate-id uint)
+    )
+    (let (
+            (election (unwrap! (map-get? elections { election-id: election-id })
+                err-not-found
+            ))
+            (candidate (unwrap!
+                (map-get? candidates {
+                    election-id: election-id,
+                    candidate-id: candidate-id,
+                })
+                err-invalid-candidate
+            ))
+            (voter-registration (map-get? registered-voters {
+                election-id: election-id,
+                voter: tx-sender,
+            }))
+            (existing-vote (map-get? voters {
+                election-id: election-id,
+                voter: tx-sender,
+            }))
+        )
+        (asserts! (get is-active election) err-voting-not-active)
+        (asserts! (>= stacks-block-height (get start-block election))
+            err-voting-not-active
+        )
+        (asserts! (< stacks-block-height (get end-block election)) err-voting-ended)
+        (asserts! (default-to false (get is-registered voter-registration))
+            err-unauthorized
+        )
+        (asserts! (not (default-to false (get has-voted existing-vote)))
+            err-already-voted
+        )
+        (map-set voters {
+            election-id: election-id,
+            voter: tx-sender,
+        } {
+            has-voted: true,
+            voted-for: candidate-id,
+            vote-block: stacks-block-height,
+        })
+        (map-set candidates {
+            election-id: election-id,
+            candidate-id: candidate-id,
+        } {
+            name: (get name candidate),
+            description: (get description candidate),
+            vote-count: (+ (get vote-count candidate) u1),
+        })
+        (map-set elections { election-id: election-id } {
+            title: (get title election),
+            description: (get description election),
+            creator: (get creator election),
+            start-block: (get start-block election),
+            end-block: (get end-block election),
+            is-active: (get is-active election),
+            total-votes: (+ (get total-votes election) u1),
+        })
+        (ok true)
+    )
+)
+
+(define-public (end-election (election-id uint))
+    (let ((election (unwrap! (map-get? elections { election-id: election-id }) err-not-found)))
+        (asserts! (is-eq (get creator election) tx-sender) err-unauthorized)
+        (asserts! (get is-active election) err-voting-not-active)
+        (asserts! (>= stacks-block-height (get end-block election)) err-voting-not-ended)
+        (map-set elections { election-id: election-id } {
+            title: (get title election),
+            description: (get description election),
+            creator: (get creator election),
+            start-block: (get start-block election),
+            end-block: (get end-block election),
+            is-active: false,
+            total-votes: (get total-votes election),
+        })
+        (ok true)
+    )
+)
+
+(define-read-only (get-election (election-id uint))
+    (map-get? elections { election-id: election-id })
+)
+
+(define-read-only (get-candidate
+        (election-id uint)
+        (candidate-id uint)
+    )
+    (map-get? candidates {
+        election-id: election-id,
+        candidate-id: candidate-id,
+    })
+)
+
+(define-read-only (get-voter-status
+        (election-id uint)
+        (voter principal)
+    )
+    (map-get? voters {
+        election-id: election-id,
+        voter: voter,
+    })
+)
+
+(define-read-only (is-voter-registered
+        (election-id uint)
+        (voter principal)
+    )
+    (default-to false
+        (get is-registered
+            (map-get? registered-voters {
+                election-id: election-id,
+                voter: voter,
+            })
+        ))
+)
+
+(define-read-only (get-candidate-count (election-id uint))
+    (default-to u0
+        (get count (map-get? candidate-counter { election-id: election-id }))
+    )
+)
+
+(define-read-only (get-election-results (election-id uint))
+    (let (
+            (election (map-get? elections { election-id: election-id }))
+            (candidate-count (get-candidate-count election-id))
+        )
+        (if (is-some election)
+            (ok {
+                election: election,
+                candidate-count: candidate-count,
+                is-ended: (not (get is-active (unwrap-panic election))),
+            })
+            (err u404)
+        )
+    )
+)
+
+(define-read-only (get-current-election-count)
+    (var-get election-counter)
+)
+
+
+
+(define-map authorized-signers principal bool)
+(define-map election-proposals
+    { proposal-id: uint }
+    {
+        election-id: uint,
+        action-type: (string-ascii 20),
+        proposer: principal,
+        created-at: uint,
+        expires-at: uint,
+        executed: bool,
+        approval-count: uint
+    }
+)
+
+(define-map proposal-signatures
+    { proposal-id: uint, signer: principal }
+    { approved: bool, signed-at: uint }
+)
+
+(define-public (add-authorized-signer (signer principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (map-set authorized-signers signer true)
+        (ok true)
+    )
+)
+
+(define-public (create-election-proposal
+        (election-id uint)
+        (action-type (string-ascii 20))
+        (duration-blocks uint)
+    )
+    (let ((proposal-id (+ (var-get proposal-counter) u1)))
+        (asserts! (default-to false (map-get? authorized-signers tx-sender)) err-not-authorized-signer)
+        (map-set election-proposals { proposal-id: proposal-id } {
+            election-id: election-id,
+            action-type: action-type,
+            proposer: tx-sender,
+            created-at: stacks-block-height,
+            expires-at: (+ stacks-block-height duration-blocks),
+            executed: false,
+            approval-count: u0
+        })
+        (var-set proposal-counter proposal-id)
+        (ok proposal-id)
+    )
+)
+
+(define-public (sign-proposal (proposal-id uint) (approve bool))
+    (let (
+        (proposal (unwrap! (map-get? election-proposals { proposal-id: proposal-id }) err-proposal-not-found))
+        (existing-sig (map-get? proposal-signatures { proposal-id: proposal-id, signer: tx-sender }))
+    )
+        (asserts! (default-to false (map-get? authorized-signers tx-sender)) err-not-authorized-signer)
+        (asserts! (< stacks-block-height (get expires-at proposal)) err-proposal-expired)
+        (asserts! (not (get executed proposal)) err-already-executed)
+        (asserts! (is-none existing-sig) err-already-signed)
+        (map-set proposal-signatures { proposal-id: proposal-id, signer: tx-sender } {
+            approved: approve,
+            signed-at: stacks-block-height
+        })
+        (if approve
+            (begin
+                (map-set election-proposals { proposal-id: proposal-id } 
+                    (merge proposal { approval-count: (+ (get approval-count proposal) u1) }))
+                (ok true))
+            (ok true)
+        )
+    )
+)
+
+(define-public (execute-proposal (proposal-id uint))
+    (let ((proposal (unwrap! (map-get? election-proposals { proposal-id: proposal-id }) err-proposal-not-found)))
+        (asserts! (>= (get approval-count proposal) (var-get required-signatures)) err-insufficient-signers)
+        (asserts! (not (get executed proposal)) err-already-executed)
+        (asserts! (< stacks-block-height (get expires-at proposal)) err-proposal-expired)
+        (map-set election-proposals { proposal-id: proposal-id }
+            (merge proposal { executed: true }))
+        (ok true)
+    )
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+    (map-get? election-proposals { proposal-id: proposal-id })
+)
+
+(define-read-only (get-signature-status (proposal-id uint) (signer principal))
+    (map-get? proposal-signatures { proposal-id: proposal-id, signer: signer })
+)
+
+(define-read-only (is-authorized-signer (signer principal))
+    (default-to false (map-get? authorized-signers signer))
+)
