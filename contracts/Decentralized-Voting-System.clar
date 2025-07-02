@@ -8,6 +8,15 @@
 (define-constant err-invalid-candidate (err u106))
 (define-constant err-voting-ended (err u107))
 (define-constant err-voting-not-ended (err u108))
+(define-constant err-insufficient-signers (err u200))
+(define-constant err-proposal-not-found (err u201))
+(define-constant err-already-signed (err u202))
+(define-constant err-not-authorized-signer (err u203))
+(define-constant err-proposal-expired (err u204))
+(define-constant err-already-executed (err u205))
+
+(define-data-var proposal-counter uint u0)
+(define-data-var required-signatures uint u3)
 
 (define-data-var election-counter uint u0)
 
@@ -276,4 +285,100 @@
 
 (define-read-only (get-current-election-count)
     (var-get election-counter)
+)
+
+
+
+(define-map authorized-signers principal bool)
+(define-map election-proposals
+    { proposal-id: uint }
+    {
+        election-id: uint,
+        action-type: (string-ascii 20),
+        proposer: principal,
+        created-at: uint,
+        expires-at: uint,
+        executed: bool,
+        approval-count: uint
+    }
+)
+
+(define-map proposal-signatures
+    { proposal-id: uint, signer: principal }
+    { approved: bool, signed-at: uint }
+)
+
+(define-public (add-authorized-signer (signer principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (map-set authorized-signers signer true)
+        (ok true)
+    )
+)
+
+(define-public (create-election-proposal
+        (election-id uint)
+        (action-type (string-ascii 20))
+        (duration-blocks uint)
+    )
+    (let ((proposal-id (+ (var-get proposal-counter) u1)))
+        (asserts! (default-to false (map-get? authorized-signers tx-sender)) err-not-authorized-signer)
+        (map-set election-proposals { proposal-id: proposal-id } {
+            election-id: election-id,
+            action-type: action-type,
+            proposer: tx-sender,
+            created-at: stacks-block-height,
+            expires-at: (+ stacks-block-height duration-blocks),
+            executed: false,
+            approval-count: u0
+        })
+        (var-set proposal-counter proposal-id)
+        (ok proposal-id)
+    )
+)
+
+(define-public (sign-proposal (proposal-id uint) (approve bool))
+    (let (
+        (proposal (unwrap! (map-get? election-proposals { proposal-id: proposal-id }) err-proposal-not-found))
+        (existing-sig (map-get? proposal-signatures { proposal-id: proposal-id, signer: tx-sender }))
+    )
+        (asserts! (default-to false (map-get? authorized-signers tx-sender)) err-not-authorized-signer)
+        (asserts! (< stacks-block-height (get expires-at proposal)) err-proposal-expired)
+        (asserts! (not (get executed proposal)) err-already-executed)
+        (asserts! (is-none existing-sig) err-already-signed)
+        (map-set proposal-signatures { proposal-id: proposal-id, signer: tx-sender } {
+            approved: approve,
+            signed-at: stacks-block-height
+        })
+        (if approve
+            (begin
+                (map-set election-proposals { proposal-id: proposal-id } 
+                    (merge proposal { approval-count: (+ (get approval-count proposal) u1) }))
+                (ok true))
+            (ok true)
+        )
+    )
+)
+
+(define-public (execute-proposal (proposal-id uint))
+    (let ((proposal (unwrap! (map-get? election-proposals { proposal-id: proposal-id }) err-proposal-not-found)))
+        (asserts! (>= (get approval-count proposal) (var-get required-signatures)) err-insufficient-signers)
+        (asserts! (not (get executed proposal)) err-already-executed)
+        (asserts! (< stacks-block-height (get expires-at proposal)) err-proposal-expired)
+        (map-set election-proposals { proposal-id: proposal-id }
+            (merge proposal { executed: true }))
+        (ok true)
+    )
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+    (map-get? election-proposals { proposal-id: proposal-id })
+)
+
+(define-read-only (get-signature-status (proposal-id uint) (signer principal))
+    (map-get? proposal-signatures { proposal-id: proposal-id, signer: signer })
+)
+
+(define-read-only (is-authorized-signer (signer principal))
+    (default-to false (map-get? authorized-signers signer))
 )
