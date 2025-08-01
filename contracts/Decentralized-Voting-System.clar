@@ -15,6 +15,11 @@
 (define-constant err-proposal-expired (err u204))
 (define-constant err-already-executed (err u205))
 
+(define-constant err-circular-delegation (err u300))
+(define-constant err-delegation-depth-exceeded (err u301))
+(define-constant err-no-delegation (err u302))
+(define-constant err-self-delegation (err u303))
+
 (define-data-var proposal-counter uint u0)
 (define-data-var required-signatures uint u3)
 
@@ -381,4 +386,102 @@
 
 (define-read-only (is-authorized-signer (signer principal))
     (default-to false (map-get? authorized-signers signer))
+)
+
+(define-map vote-delegations
+    { election-id: uint, delegator: principal }
+    { delegate: principal, delegated-at: uint }
+)
+
+(define-public (delegate-vote
+        (election-id uint)
+        (delegate principal)
+    )
+    (let (
+        (election (unwrap! (map-get? elections { election-id: election-id }) err-not-found))
+        (delegator-registration (map-get? registered-voters { election-id: election-id, voter: tx-sender }))
+        (delegate-registration (map-get? registered-voters { election-id: election-id, voter: delegate }))
+        (existing-vote (map-get? voters { election-id: election-id, voter: tx-sender }))
+        (existing-delegation (map-get? vote-delegations { election-id: election-id, delegator: delegate }))
+    )
+        (asserts! (get is-active election) err-voting-not-active)
+        (asserts! (< stacks-block-height (get end-block election)) err-voting-ended)
+        (asserts! (default-to false (get is-registered delegator-registration)) err-unauthorized)
+        (asserts! (default-to false (get is-registered delegate-registration)) err-unauthorized)
+        (asserts! (not (is-eq tx-sender delegate)) err-self-delegation)
+        (asserts! (not (default-to false (get has-voted existing-vote))) err-already-voted)
+        (asserts! (is-none existing-delegation) err-circular-delegation)
+        (map-set vote-delegations { election-id: election-id, delegator: tx-sender } {
+            delegate: delegate,
+            delegated-at: stacks-block-height
+        })
+        (ok true)
+    )
+)
+
+(define-public (revoke-delegation (election-id uint))
+    (let (
+        (election (unwrap! (map-get? elections { election-id: election-id }) err-not-found))
+        (delegation (map-get? vote-delegations { election-id: election-id, delegator: tx-sender }))
+    )
+        (asserts! (get is-active election) err-voting-not-active)
+        (asserts! (< stacks-block-height (get end-block election)) err-voting-ended)
+        (asserts! (is-some delegation) err-no-delegation)
+        (map-delete vote-delegations { election-id: election-id, delegator: tx-sender })
+        (ok true)
+    )
+)
+
+(define-public (cast-delegated-vote
+        (election-id uint)
+        (candidate-id uint)
+        (delegator principal)
+    )
+    (let (
+        (election (unwrap! (map-get? elections { election-id: election-id }) err-not-found))
+        (delegation (unwrap! (map-get? vote-delegations { election-id: election-id, delegator: delegator }) err-no-delegation))
+        (candidate (unwrap! (map-get? candidates { election-id: election-id, candidate-id: candidate-id }) err-invalid-candidate))
+        (delegator-registration (map-get? registered-voters { election-id: election-id, voter: delegator }))
+        (existing-vote (map-get? voters { election-id: election-id, voter: delegator }))
+    )
+        (asserts! (is-eq tx-sender (get delegate delegation)) err-unauthorized)
+        (asserts! (get is-active election) err-voting-not-active)
+        (asserts! (>= stacks-block-height (get start-block election)) err-voting-not-active)
+        (asserts! (< stacks-block-height (get end-block election)) err-voting-ended)
+        (asserts! (default-to false (get is-registered delegator-registration)) err-unauthorized)
+        (asserts! (not (default-to false (get has-voted existing-vote))) err-already-voted)
+        (map-set voters { election-id: election-id, voter: delegator } {
+            has-voted: true,
+            voted-for: candidate-id,
+            vote-block: stacks-block-height,
+        })
+        (map-set candidates { election-id: election-id, candidate-id: candidate-id } {
+            name: (get name candidate),
+            description: (get description candidate),
+            vote-count: (+ (get vote-count candidate) u1),
+        })
+        (map-set elections { election-id: election-id } {
+            title: (get title election),
+            description: (get description election),
+            creator: (get creator election),
+            start-block: (get start-block election),
+            end-block: (get end-block election),
+            is-active: (get is-active election),
+            total-votes: (+ (get total-votes election) u1),
+        })
+        (ok true)
+    )
+)
+
+(define-read-only (get-delegation (election-id uint) (voter principal))
+    (map-get? vote-delegations { election-id: election-id, delegator: voter })
+)
+
+(define-read-only (count-delegated-votes (election-id uint) (delegate principal))
+    (let (
+        (delegation-1 (map-get? vote-delegations { election-id: election-id, delegator: delegate }))
+        (has-delegation (is-some delegation-1))
+    )
+        (if has-delegation u0 u1)
+    )
 )
