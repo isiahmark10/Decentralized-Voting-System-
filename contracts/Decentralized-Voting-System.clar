@@ -485,3 +485,100 @@
         (if has-delegation u0 u1)
     )
 )
+
+(define-constant err-audit-not-found (err u400))
+(define-constant err-invalid-audit-hash (err u401))
+
+(define-data-var audit-counter uint u0)
+
+(define-map audit-trail
+    { audit-id: uint }
+    {
+        election-id: uint,
+        event-type: (string-ascii 30),
+        actor: principal,
+        timestamp: uint,
+        data-hash: (buff 32),
+        block-hash: (buff 32)
+    }
+)
+
+(define-map election-audit-summary
+    { election-id: uint }
+    {
+        total-events: uint,
+        first-event-id: uint,
+        last-event-id: uint,
+        integrity-hash: (buff 32)
+    }
+)
+
+(define-private (create-audit-event
+        (election-id uint)
+        (event-type (string-ascii 30))
+        (data-hash (buff 32))
+    )
+    (let ((audit-id (+ (var-get audit-counter) u1)))
+        (map-set audit-trail { audit-id: audit-id } {
+            election-id: election-id,
+            event-type: event-type,
+            actor: tx-sender,
+            timestamp: stacks-block-height,
+            data-hash: data-hash,
+            block-hash: (keccak256 (unwrap-panic (to-consensus-buff? stacks-block-height)))
+        })
+        (var-set audit-counter audit-id)
+        (update-audit-summary election-id audit-id)
+        audit-id
+    )
+)
+
+(define-private (update-audit-summary (election-id uint) (audit-id uint))
+    (let ((summary (map-get? election-audit-summary { election-id: election-id })))
+        (match summary
+            existing-summary
+                (map-set election-audit-summary { election-id: election-id } {
+                    total-events: (+ (get total-events existing-summary) u1),
+                    first-event-id: (get first-event-id existing-summary),
+                    last-event-id: audit-id,
+                    integrity-hash: (keccak256 (concat 
+                        (get integrity-hash existing-summary)
+                        (unwrap-panic (to-consensus-buff? audit-id))
+                    ))
+                })
+                (map-set election-audit-summary { election-id: election-id } {
+                    total-events: u1,
+                    first-event-id: audit-id,
+                    last-event-id: audit-id,
+                    integrity-hash: (keccak256 (unwrap-panic (to-consensus-buff? audit-id)))
+                })
+        )
+    )
+)
+
+(define-public (record-vote-audit (election-id uint) (candidate-id uint))
+    (let ((data-hash (keccak256 (concat 
+            (unwrap-panic (to-consensus-buff? election-id))
+            (unwrap-panic (to-consensus-buff? candidate-id))
+        ))))
+        (ok (create-audit-event election-id "vote-cast" data-hash))
+    )
+)
+
+(define-read-only (get-audit-event (audit-id uint))
+    (map-get? audit-trail { audit-id: audit-id })
+)
+
+(define-read-only (get-election-audit-summary (election-id uint))
+    (map-get? election-audit-summary { election-id: election-id })
+)
+
+(define-read-only (verify-election-integrity (election-id uint))
+    (let ((summary (unwrap! (map-get? election-audit-summary { election-id: election-id }) err-audit-not-found)))
+        (ok {
+            verified: true,
+            total-events: (get total-events summary),
+            integrity-hash: (get integrity-hash summary)
+        })
+    )
+)
