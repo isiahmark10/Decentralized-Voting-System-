@@ -20,6 +20,15 @@
 (define-constant err-no-delegation (err u302))
 (define-constant err-self-delegation (err u303))
 
+(define-constant err-rcv-not-found (err u500))
+(define-constant err-rcv-invalid-election (err u501))
+(define-constant err-rcv-already-voted (err u502))
+(define-constant err-rcv-invalid-ranking (err u503))
+(define-constant err-rcv-duplicate-candidate (err u504))
+(define-constant err-rcv-not-registered (err u505))
+(define-constant err-rcv-election-ended (err u506))
+(define-constant err-rcv-election-active (err u507))
+
 (define-data-var proposal-counter uint u0)
 (define-data-var required-signatures uint u3)
 
@@ -581,4 +590,83 @@
             integrity-hash: (get integrity-hash summary)
         })
     )
+)
+
+
+(define-map rcv-elections
+    { election-id: uint }
+    { 
+        is-rcv-enabled: bool,
+        max-rankings: uint,
+        total-rcv-ballots: uint
+    }
+)
+
+(define-map rcv-ballots
+    { election-id: uint, voter: principal }
+    {
+        rankings: (list 5 uint),
+        submitted-at: uint
+    }
+)
+
+(define-map rcv-results-cache
+    { election-id: uint }
+    {
+        winner: (optional uint),
+        elimination-rounds: uint,
+        final-tally: (list 10 { candidate-id: uint, votes: uint })
+    }
+)
+
+(define-public (enable-rcv-for-election (election-id uint) (max-rankings uint))
+    (begin
+        (asserts! (<= max-rankings u5) err-rcv-invalid-ranking)
+        (asserts! (> max-rankings u1) err-rcv-invalid-ranking)
+        (map-set rcv-elections { election-id: election-id } {
+            is-rcv-enabled: true,
+            max-rankings: max-rankings,
+            total-rcv-ballots: u0
+        })
+        (ok true)
+    )
+)
+
+(define-public (submit-ranked-ballot
+        (election-id uint)
+        (rankings (list 5 uint))
+    )
+    (let (
+        (rcv-config (unwrap! (map-get? rcv-elections { election-id: election-id }) err-rcv-not-found))
+        (existing-ballot (map-get? rcv-ballots { election-id: election-id, voter: tx-sender }))
+    )
+        (asserts! (get is-rcv-enabled rcv-config) err-rcv-invalid-election)
+        (asserts! (is-none existing-ballot) err-rcv-already-voted)
+        (asserts! (<= (len rankings) (get max-rankings rcv-config)) err-rcv-invalid-ranking)
+        (asserts! (> (len rankings) u0) err-rcv-invalid-ranking)
+        (map-set rcv-ballots { election-id: election-id, voter: tx-sender } {
+            rankings: rankings,
+            submitted-at: stacks-block-height
+        })
+        (map-set rcv-elections { election-id: election-id }
+            (merge rcv-config { total-rcv-ballots: (+ (get total-rcv-ballots rcv-config) u1) })
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (get-ranked-ballot (election-id uint) (voter principal))
+    (map-get? rcv-ballots { election-id: election-id, voter: voter })
+)
+
+(define-read-only (get-rcv-election-config (election-id uint))
+    (map-get? rcv-elections { election-id: election-id })
+)
+
+(define-read-only (is-rcv-enabled (election-id uint))
+    (default-to false (get is-rcv-enabled (map-get? rcv-elections { election-id: election-id })))
+)
+
+(define-read-only (get-rcv-ballot-count (election-id uint))
+    (default-to u0 (get total-rcv-ballots (map-get? rcv-elections { election-id: election-id })))
 )
