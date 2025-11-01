@@ -29,6 +29,14 @@
 (define-constant err-rcv-election-ended (err u506))
 (define-constant err-rcv-election-active (err u507))
 
+(define-constant err-stake-too-low (err u600))
+(define-constant err-stake-already-exists (err u601))
+(define-constant err-no-stake-found (err u602))
+(define-constant err-election-still-active (err u603))
+(define-constant err-stake-withdrawal-failed (err u604))
+(define-constant min-stake-amount u1000000)
+(define-constant max-stake-amount u100000000)
+
 (define-data-var proposal-counter uint u0)
 (define-data-var required-signatures uint u3)
 
@@ -669,4 +677,104 @@
 
 (define-read-only (get-rcv-ballot-count (election-id uint))
     (default-to u0 (get total-rcv-ballots (map-get? rcv-elections { election-id: election-id })))
+)
+
+
+(define-map voter-stakes
+    { election-id: uint, voter: principal }
+    { 
+        amount: uint,
+        weight: uint,
+        staked-at: uint
+    }
+)
+
+(define-map weighted-election-stats
+    { election-id: uint }
+    {
+        total-weighted-votes: uint,
+        total-stake-pool: uint,
+        winning-candidate-id: (optional uint)
+    }
+)
+
+(define-map weighted-candidate-votes
+    { election-id: uint, candidate-id: uint }
+    { weighted-vote-count: uint }
+)
+
+(define-private (calculate-vote-weight (stake-amount uint))
+    (if (<= stake-amount min-stake-amount)
+        u1
+        (if (>= stake-amount max-stake-amount)
+            u10
+            (+ u1 (/ (* (- stake-amount min-stake-amount) u9) (- max-stake-amount min-stake-amount)))
+        )
+    )
+)
+
+(define-public (cast-weighted-vote
+        (election-id uint)
+        (candidate-id uint)
+        (stake-amount uint)
+    )
+    (let (
+        (vote-weight (calculate-vote-weight stake-amount))
+        (existing-stake (map-get? voter-stakes { election-id: election-id, voter: tx-sender }))
+        (election (unwrap! (map-get? elections { election-id: election-id }) err-not-found))
+        (stats (default-to 
+            { total-weighted-votes: u0, total-stake-pool: u0, winning-candidate-id: none }
+            (map-get? weighted-election-stats { election-id: election-id })
+        ))
+        (current-weighted-votes (default-to u0 
+            (get weighted-vote-count 
+                (map-get? weighted-candidate-votes { election-id: election-id, candidate-id: candidate-id })
+            )
+        ))
+    )
+        (asserts! (is-none existing-stake) err-stake-already-exists)
+        (asserts! (>= stake-amount min-stake-amount) err-stake-too-low)
+        (asserts! (get is-active election) err-voting-not-active)
+        (unwrap! (stx-transfer? stake-amount tx-sender (as-contract tx-sender)) err-stake-withdrawal-failed)
+        (map-set voter-stakes { election-id: election-id, voter: tx-sender } {
+            amount: stake-amount,
+            weight: vote-weight,
+            staked-at: stacks-block-height
+        })
+        (map-set weighted-candidate-votes { election-id: election-id, candidate-id: candidate-id } {
+            weighted-vote-count: (+ current-weighted-votes vote-weight)
+        })
+        (map-set weighted-election-stats { election-id: election-id } {
+            total-weighted-votes: (+ (get total-weighted-votes stats) vote-weight),
+            total-stake-pool: (+ (get total-stake-pool stats) stake-amount),
+            winning-candidate-id: (get winning-candidate-id stats)
+        })
+        (ok vote-weight)
+    )
+)
+
+(define-public (finalize-weighted-election (election-id uint) (winning-candidate-id uint))
+    (let (
+        (election (unwrap! (map-get? elections { election-id: election-id }) err-not-found))
+        (stats (unwrap! (map-get? weighted-election-stats { election-id: election-id }) err-not-found))
+    )
+        (asserts! (is-eq (get creator election) tx-sender) err-unauthorized)
+        (asserts! (not (get is-active election)) err-election-still-active)
+        (map-set weighted-election-stats { election-id: election-id }
+            (merge stats { winning-candidate-id: (some winning-candidate-id) })
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (get-voter-stake (election-id uint) (voter principal))
+    (map-get? voter-stakes { election-id: election-id, voter: voter })
+)
+
+(define-read-only (get-weighted-stats (election-id uint))
+    (map-get? weighted-election-stats { election-id: election-id })
+)
+
+(define-read-only (get-candidate-weighted-votes (election-id uint) (candidate-id uint))
+    (map-get? weighted-candidate-votes { election-id: election-id, candidate-id: candidate-id })
 )
